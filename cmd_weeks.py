@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 import datetime
+import sys
 
-from api import ApiError, list_weeks, probe_newer_weeks
+from api import ApiError, list_weeks, iter_probed_weeks
 from constants import WEB_URL, BOLD, DIM, GREEN
 from utils import c, die, dump_json
 
@@ -13,10 +14,11 @@ def cmd_weeks(args):
         die(str(e))
     today = datetime.date.today()
     if weeks and today > weeks[0]["end"]:
+        newer = []
         try:
-            newer = probe_newer_weeks(weeks)
-        except ApiError:
-            newer = []
+            newer.extend(iter_probed_weeks(weeks))
+        except ApiError as e:
+            print(f"警告：周菜单列表可能不完整：{e}", file=sys.stderr)
         if newer:
             weeks = sorted(newer + weeks, key=lambda w: w["start"], reverse=True)
     weeks = weeks[: args.limit] if args.limit else weeks

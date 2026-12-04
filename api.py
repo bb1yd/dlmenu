@@ -20,8 +20,18 @@ class ApiError(RuntimeError):
         self.code = code
 
 
+class NotFoundError(ApiError):
+    """菜单详情接口已确认该周不存在。"""
+
+    def __init__(self, message):
+        super().__init__(message, code=11911)
+
+
 CACHE_DIR = Path(os.environ.get("DLMENU_CACHE_DIR", Path.home() / ".dlmenu" / "cache"))
 CACHE_TTL = int(os.environ.get("DLMENU_CACHE_TTL", "1800"))  # 秒，设为 0 关闭缓存
+NOT_FOUND_TTL = 300
+_ITEM_LIST = "api/info/canteen_item_list"
+_MISSING_WEEK_KEY = "__dlmenu_missing_week__"
 
 
 def _cache_path(path, params):
@@ -29,21 +39,37 @@ def _cache_path(path, params):
     return CACHE_DIR / f"{key}.json"
 
 
-def _get(path, params=None, timeout=15):
-    params = params or {}
-    cp = _cache_path(path, params)
-    if CACHE_TTL > 0 and cp.is_file() and time.time() - cp.stat().st_mtime < CACHE_TTL:
-        try:
-            return json.loads(cp.read_text("utf-8"))
-        except (OSError, ValueError):
-            pass
-    data = _fetch(path, params, timeout)
+def _write_cache(cp, data):
     if CACHE_TTL > 0:
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         except OSError:
             pass
+
+
+def _get(path, params=None, timeout=15):
+    params = params or {}
+    cp = _cache_path(path, params)
+    if CACHE_TTL > 0:
+        try:
+            age = time.time() - cp.stat().st_mtime
+            cached = json.loads(cp.read_text("utf-8")) if age < CACHE_TTL else None
+        except (OSError, ValueError):
+            cached = None
+        if isinstance(cached, dict) and _MISSING_WEEK_KEY in cached:
+            if age < NOT_FOUND_TTL:
+                raise NotFoundError(cached[_MISSING_WEEK_KEY])
+        elif cached is not None:
+            # 旧版负缓存包含普通 4xx，不再使用。
+            if not isinstance(cached, dict) or "__dlmenu_error__" not in cached:
+                return cached
+    try:
+        data = _fetch(path, params, timeout)
+    except NotFoundError as e:
+        _write_cache(cp, {_MISSING_WEEK_KEY: str(e)})
+        raise
+    _write_cache(cp, data)
     return data
 
 
@@ -59,17 +85,37 @@ def _fetch(path, params, timeout, retries=3):
     for attempt in range(retries):
         try:
             resp = requests.get(API_BASE + path, params=params, headers=HEADERS, timeout=timeout)
+            if path == _ITEM_LIST and resp.status_code == 404:
+                try:
+                    error = resp.json()
+                except ValueError:
+                    error = None
+                if isinstance(error, dict) and error.get("code") == 11911:
+                    raise NotFoundError(error.get("message") or "周菜单不存在")
             resp.raise_for_status()
-            body = resp.json()
-            break
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status is not None and 400 <= status < 500 and status != 429:
+                raise ApiError(f"接口返回 HTTP {status}") from e
+            if attempt == retries - 1:
+                raise ApiError(f"网络请求失败: {e}") from e
         except requests.RequestException as e:
             if attempt == retries - 1:
                 raise ApiError(f"网络请求失败: {e}") from e
-            time.sleep(0.8 * (attempt + 1))
-        except ValueError as e:
-            raise ApiError("接口返回的不是 JSON") from e
-    if body.get("code") != 200:
-        raise ApiError(body.get("message") or f"接口返回 code={body.get('code')}", code=body.get("code"))
+        else:
+            break
+        time.sleep(0.8 * (attempt + 1))
+    try:
+        body = resp.json()
+    except ValueError as e:
+        raise ApiError("接口返回的不是 JSON") from e
+    if not isinstance(body, dict):
+        raise ApiError("接口返回的 JSON 格式不正确")
+    code = body.get("code")
+    if code != 200:
+        raise ApiError(body.get("message") or f"接口返回 code={code}", code=code)
+    if "data" not in body:
+        raise ApiError("接口响应缺少 data")
     return body["data"]
 
 
@@ -123,7 +169,7 @@ def parse_title_date(text):
     return (start, end) if start <= end else None
 
 
-def _iter_probed_weeks(weeks, limit=None):
+def iter_probed_weeks(weeks, limit=None):
     """按 id 向上探测周列表之后已发布但未列入的周。"""
     limit = WEEK_PROBE_LIMIT if limit is None else limit
     if not weeks or limit <= 0:
@@ -138,9 +184,7 @@ def _iter_probed_weeks(weeks, limit=None):
                 "page": 1, "page_size": 150, "week_id": week_id,
                 "week": WEEKDAYS_CN[0], "remark": "中学",
             })
-        except ApiError as e:
-            if e.code is None:
-                raise  # 网络/解析错误直接抛出，不误判为“周不存在”
+        except NotFoundError:
             misses += 1
             if misses >= WEEK_PROBE_MISSES:
                 return  # id 已经用尽，后面的周不会存在
@@ -157,7 +201,7 @@ def _iter_probed_weeks(weeks, limit=None):
 def probe_newer_weeks(weeks=None, limit=None):
     """探测周列表之后所有已发布但未列入的周（按开始日期倒序）。"""
     weeks = weeks if weeks is not None else list_weeks()
-    found = list(_iter_probed_weeks(weeks, limit=limit))
+    found = list(iter_probed_weeks(weeks, limit=limit))
     found.sort(key=lambda w: w["start"], reverse=True)
     return found
 
@@ -171,7 +215,7 @@ def probe_week(date, weeks=None, limit=None):
     weeks = weeks if weeks is not None else list_weeks()
     if not weeks or date <= max(w["end"] for w in weeks):
         return None
-    for w in _iter_probed_weeks(weeks, limit=limit):
+    for w in iter_probed_weeks(weeks, limit=limit):
         if w["start"] > date:
             return None  # 已经越过目标周，说明那一周确实没发布
         if w["start"] <= date <= w["end"]:
